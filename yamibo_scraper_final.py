@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""
+Yamibo小说爬虫 - 最终版
+严格按照需求实现
+"""
+import argparse
+import hashlib
+import os
+import re
+import requests
+from bs4 import BeautifulSoup, NavigableString
+from ebooklib import epub
+import time
+import hashlib
+from urllib.parse import urljoin
+
+
+class YamiboScraper:
+    def __init__(self, username, password):
+        self.username = username
+        self.password = password
+        self.session = requests.Session()
+        self.session.headers.update({
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        })
+        self.base_url = 'https://bbs.yamibo.com'
+        self.images = {}  # {url: (filename, binary_data)}
+        self.thread_title = ''
+        self.op_id = ''
+        self.op_name = ''
+        self.cache_dir = '/tmp/yamibo_cache'
+        os.makedirs(self.cache_dir, exist_ok=True)
+
+    def _fetch_page(self, url):
+        """获取页面HTML，优先读取 /tmp/yamibo_cache/ 缓存"""
+        url_hash = hashlib.md5(url.encode()).hexdigest()
+        cache_file = os.path.join(self.cache_dir, f"{url_hash}.html")
+
+        if os.path.exists(cache_file):
+            with open(cache_file, 'r', encoding='utf-8') as f:
+                return f.read()
+
+        response = self.session.get(url)
+        html = response.text
+        with open(cache_file, 'w', encoding='utf-8') as f:
+            f.write(html)
+        return html
+
+    def login(self):
+        """登录yamibo论坛"""
+        print("正在登录...")
+
+        login_page = self.session.get(f'{self.base_url}/member.php?mod=logging&action=login')
+        soup = BeautifulSoup(login_page.text, 'lxml')
+
+        formhash = soup.find('input', {'name': 'formhash'})
+        formhash_value = formhash['value'] if formhash else ''
+
+        login_data = {
+            'formhash': formhash_value,
+            'referer': self.base_url,
+            'loginfield': 'username',
+            'username': self.username,
+            'password': self.password,
+            'questionid': 0,
+            'answer': '',
+            'loginsubmit': 'true'
+        }
+
+        response = self.session.post(
+            f'{self.base_url}/member.php?mod=logging&action=login&loginsubmit=yes&infloat=yes&lssubmit=yes&inajax=1',
+            data=login_data
+        )
+
+        # 等待登录完成
+        time.sleep(2)
+
+        # 简化检测：只要登录POST没报错就认为成功
+        # 实际能否访问数据会在爬取时验证
+        print(f"✓ 登录请求已发送")
+        return True
+
+    def _make_page_url(self, base_url, page_num):
+        """生成指定页码的URL，兼容两种格式"""
+        # 格式1: /thread-{tid}-{page}-{n}.html
+        if re.search(r'thread-\d+-\d+-\d+\.html', base_url):
+            return re.sub(r'(/thread-\d+)-\d+(-\d+\.html)', rf'\1-{page_num}\2', base_url)
+        # 格式2: forum.php?...&page=n&...
+        cleaned = re.sub(r'([?&])page=\d+&?', lambda m: m.group(1) if m.group(0).endswith('&') else '', base_url)
+        cleaned = cleaned.rstrip('?&')
+        sep = '&' if '?' in cleaned else '?'
+        return f"{cleaned}{sep}page={page_num}"
+
+    def get_thread_pages(self, thread_url):
+        """获取从当前页开始的所有页面URL，同时从首页soup中提取帖子标题和楼主信息"""
+        print(f"正在分析帖子: {thread_url}")
+        soup = BeautifulSoup(self._fetch_page(thread_url), 'lxml')
+
+        # 从首页soup提取帖子标题和楼主信息（避免重复请求）
+        title_tag = soup.find('title')
+        raw_title = title_tag.get_text().strip() if title_tag else ''
+        self.thread_title = raw_title.split('-')[0].strip() if '-' in raw_title else raw_title
+
+        self.op_id, self.op_name = '', ''
+        first_post = soup.find('div', id=re.compile(r'^post_\d+'))
+        if first_post:
+            author_link = first_post.find('a', href=re.compile(r'uid[=-]\d+'))
+            if author_link:
+                uid_match = re.search(r'uid[=-](\d+)', author_link.get('href', ''))
+                if uid_match:
+                    self.op_id = uid_match.group(1)
+                self.op_name = author_link.get_text().strip()
+
+        # 若当前页非第1页，另外请求第1页获取楼主信息
+        m = re.search(r'thread-\d+-(\d+)-\d+\.html', thread_url)
+        if m:
+            start_page = int(m.group(1))
+        else:
+            m = re.search(r'[?&]page=(\d+)', thread_url)
+            start_page = int(m.group(1)) if m else 1
+
+        if start_page > 1 and not self.op_id:
+            page1_url = self._make_page_url(thread_url, 1)
+            s1 = BeautifulSoup(self._fetch_page(page1_url), 'lxml')
+            title_tag = s1.find('title')
+            raw_title = title_tag.get_text().strip() if title_tag else ''
+            self.thread_title = raw_title.split('-')[0].strip() if '-' in raw_title else raw_title
+            first_post = s1.find('div', id=re.compile(r'^post_\d+'))
+            if first_post:
+                author_link = first_post.find('a', href=re.compile(r'uid[=-]\d+'))
+                if author_link:
+                    uid_match = re.search(r'uid[=-](\d+)', author_link.get('href', ''))
+                    if uid_match:
+                        self.op_id = uid_match.group(1)
+                    self.op_name = author_link.get_text().strip()
+
+        pages = [thread_url]
+
+        # 检测最大页码
+        max_page = start_page
+        pagination = soup.find('div', class_='pg')
+        if pagination:
+            last_link = pagination.find('a', class_='last')
+            if last_link:
+                href = last_link.get('href', '')
+                pm = re.search(r'thread-\d+-(\d+)-\d+\.html', href) or re.search(r'page=(\d+)', href)
+                if pm:
+                    max_page = int(pm.group(1))
+            if max_page == start_page:
+                # 没有 last 链接时，从页码数字链接中找最大值
+                for a in pagination.find_all('a'):
+                    href = a.get('href', '')
+                    pm = re.search(r'thread-\d+-(\d+)-\d+\.html', href) or re.search(r'page=(\d+)', href)
+                    if pm:
+                        max_page = max(max_page, int(pm.group(1)))
+
+        if max_page > start_page:
+            print(f"发现 {max_page} 页内容，从第 {start_page} 页开始")
+        else:
+            print(f"共 {max_page} 页内容")
+
+        for page_num in range(start_page + 1, max_page + 1):
+            pages.append(self._make_page_url(thread_url, page_num))
+
+        return pages
+
+    def download_image(self, img_url):
+        """下载图片到本地"""
+        if img_url in self.images:
+            return self.images[img_url]
+
+        try:
+            # 补全URL
+            if img_url.startswith('//'):
+                img_url = 'https:' + img_url
+            elif img_url.startswith('/'):
+                img_url = self.base_url + img_url
+            elif img_url.startswith('data/') or img_url.startswith('attachment/'):
+                # 相对路径的附件
+                img_url = self.base_url + '/' + img_url
+            elif not img_url.startswith('http'):
+                # 其他相对路径也补全
+                img_url = self.base_url + '/' + img_url
+
+            response = self.session.get(img_url, timeout=10)
+            if response.status_code == 200:
+                # 生成文件名
+                img_hash = hashlib.md5(img_url.encode()).hexdigest()[:10]
+                ext = img_url.split('.')[-1].split('?')[0].lower()[:4]
+                if ext not in ['jpg', 'jpeg', 'png', 'gif', 'webp']:
+                    ext = 'jpg'
+                filename = f"img_{img_hash}.{ext}"
+
+                self.images[img_url] = (filename, response.content)
+                print(f"  ✓ 下载图片: {filename}")
+                return filename, response.content
+        except Exception as e:
+            print(f"  ✗ 下载失败: {img_url[:60]}... ({str(e)[:30]})")
+            pass
+
+        return None, None
+
+    def chinese_to_arabic(self, chinese_num):
+        """中文数字转阿拉伯数字"""
+        if chinese_num.isdigit():
+            return int(chinese_num)
+
+        chinese_map = {
+            '零': 0, '一': 1, '二': 2, '三': 3, '四': 4,
+            '五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+            '十': 10, '百': 100
+        }
+
+        result = 0
+        temp = 0
+
+        for char in chinese_num:
+            if char in chinese_map:
+                num = chinese_map[char]
+                if num >= 10:
+                    if temp == 0:
+                        temp = 1
+                    result += temp * num
+                    temp = 0
+                else:
+                    temp = num
+
+        result += temp
+        return result if result > 0 else 1
+
+    def detect_chapter_from_html(self, content_div):
+        """
+        从HTML中检测章节，避免识别超链接文本
+        返回: (chapter_num, chapter_title)
+        """
+        # 获取前4行的纯文本，同时记录是否在超链接中
+        # 按视觉行提取：内联元素（font/span/a/strong等）与相邻文本拼为同一行，
+        # 只在<br>或块级元素（div/p）处换行
+        lines_info = []  # [(text, is_in_link), ...]
+
+        def collect_inline(elem, in_link=False):
+            """递归收集内联元素的纯文本，返回(text, has_link)"""
+            parts = []
+            has_link = in_link
+            for child in elem.children:
+                if isinstance(child, NavigableString):
+                    parts.append(str(child).replace('\xa0', ' '))
+                elif child.name == 'a':
+                    inner, _ = collect_inline(child, True)
+                    parts.append(inner)
+                    has_link = True
+                elif child.name in ['font', 'span', 'strong', 'b', 'em', 'i']:
+                    inner, child_has_link = collect_inline(child, in_link)
+                    parts.append(inner)
+                    if child_has_link:
+                        has_link = True
+                # br和块元素在内联收集时忽略
+            return ''.join(parts), has_link
+
+        def flush(buf_parts, is_link):
+            """将缓冲区内容作为一行写入lines_info"""
+            if len(lines_info) >= 4:
+                return
+            text = ''.join(buf_parts).strip()
+            if text:
+                lines_info.append((text, is_link))
+
+        def process_block(elem, in_link=False):
+            """按块处理：内联内容累积到缓冲区，遇<br>或块元素时换行"""
+            if len(lines_info) >= 4:
+                return
+            buf = []
+            buf_is_link = in_link
+            for child in elem.children:
+                if len(lines_info) >= 4:
+                    break
+                if isinstance(child, NavigableString):
+                    buf.append(str(child).replace('\xa0', ' '))
+                elif child.name == 'br':
+                    flush(buf, buf_is_link)
+                    buf = []
+                    buf_is_link = in_link
+                elif child.name in ['font', 'span', 'strong', 'b', 'em', 'i']:
+                    text, child_has_link = collect_inline(child, in_link)
+                    buf.append(text)
+                    if child_has_link:
+                        buf_is_link = True
+                elif child.name == 'a':
+                    text, _ = collect_inline(child, True)
+                    buf.append(text)
+                    buf_is_link = True
+                elif child.name in ['div', 'p']:
+                    flush(buf, buf_is_link)
+                    buf = []
+                    buf_is_link = in_link
+                    if len(lines_info) < 4:
+                        process_block(child, in_link)
+                else:
+                    flush(buf, buf_is_link)
+                    buf = []
+                    buf_is_link = in_link
+                    if len(lines_info) < 4:
+                        process_block(child, in_link)
+            flush(buf, buf_is_link)
+
+        process_block(content_div)
+
+        # 章节匹配模式（关键字前必须是开头或空白，数字后必须是空白或结尾）
+        patterns = [
+            r'(?:^|\s)Episode\s*(\d+)(?:\s+(.*))?$',
+            r'(?:^|\s)episode\s*(\d+)(?:\s+(.*))?$',
+            r'(?:^|\s)EPISODE\s*(\d+)(?:\s+(.*))?$',
+            r'(?:^|\s)pisode\s*(\d+)(?:\s+(.*))?$',
+            r'(?:^|\s)Pisode\s*(\d+)(?:\s+(.*))?$',
+            r'(?:^|\s)第([零一二三四五六七八九十百\d]+)章(?:\s+(.*))?$',
+            r'(?:^|\s)第([零一二三四五六七八九十百\d]+)话(?:\s+(.*))?$',
+            r'(?:^|\s)Chapter\s*(\d+)(?:\s+(.*))?$',
+            r'(?:^|\s)chapter\s*(\d+)(?:\s+(.*))?$',
+            r'(?:^|\s)【第([零一二三四五六七八九十百\d]+)章】(?:\s+(.*))?$',
+            r'(?:^|\s)\[第([零一二三四五六七八九十百\d]+)章\](?:\s+(.*))?$',
+        ]
+
+        # 检测前4行
+        for i, (line, is_in_link) in enumerate(lines_info):
+            if is_in_link:  # 超链接中的文本不识别
+                continue
+
+            if len(line) > 100:  # 太长的行跳过
+                continue
+
+            for pattern in patterns:
+                match = re.search(pattern, line, re.IGNORECASE)
+                if match:
+                    chapter_num_str = match.group(1)
+                    # group(2)可能是None，需要处理
+                    chapter_title = (match.group(2) or '').strip() if len(match.groups()) > 1 else ''
+
+                    chapter_num = self.chinese_to_arabic(chapter_num_str)
+
+                    # 如果有标题，直接返回
+                    if chapter_title:
+                        return chapter_num, f"第 {chapter_num} 章 {chapter_title}"
+
+                    # 没有标题，检查前一行
+                    if i > 0:
+                        prev_line, prev_is_link = lines_info[i - 1]
+                        # 前一行不是超链接、不是分隔符、长度合适
+                        if prev_line and not prev_is_link and len(prev_line) < 50:
+                            # 检查不是分隔符
+                            if not re.match(r'^[-─=_]{3,}$', prev_line):
+                                return chapter_num, f"第 {chapter_num} 章 {prev_line}"
+
+                    return chapter_num, f"第 {chapter_num} 章"
+
+        return None, None
+
+    def scrape_post_content(self, thread_url, author_id=None):
+        """爬取所有帖子。author_id 为 None 时自动使用楼主ID"""
+        pages = self.get_thread_pages(thread_url)  # 同时填充 self.op_id / self.op_name / self.thread_title
+
+        if author_id is None:
+            author_id = self.op_id
+        if not author_id:
+            print("无法确定作者ID，请通过 -a 手动指定")
+            return []
+
+        all_posts = []
+
+        for idx, page_url in enumerate(pages, 1):
+            print(f"正在爬取第 {idx}/{len(pages)} 页...")
+            time.sleep(1)
+
+            soup = BeautifulSoup(self._fetch_page(page_url), 'lxml')
+
+            posts = soup.find_all('div', id=re.compile(r'^post_\d+'))
+
+            for post in posts:
+                author_link = post.find('a', href=re.compile(rf'uid[=-]{author_id}'))
+                if not author_link:
+                    continue
+
+                content_div = post.find('td', class_='t_f')
+                if content_div:
+                    # 移除编辑信息
+                    for tag in content_div.find_all('i', class_='pstatus'):
+                        tag.decompose()
+
+                    # 移除引用
+                    for tag in content_div.find_all('blockquote'):
+                        tag.decompose()
+
+                    # 移除附件信息
+                    for tag in content_div.find_all(['div', 'dl', 'dd', 'span', 'p'],
+                                                     class_=re.compile(r'(attach|tip|imgalt|attnm|imgtitle)')):
+                        tag.decompose()
+
+                    # 移除包含附件关键字的小段落
+                    for tag in list(content_div.find_all(['div', 'p', 'span', 'font'])):
+                        text = tag.get_text()
+                        if len(text) < 200 and any(kw in text for kw in
+                            ['下载附件', '保存到相册', '上传', 'KB', 'MB', '下载次数', '点击文件名下载']):
+                            tag.decompose()
+
+                    for tag in content_div.find_all(['script', 'style']):
+                        tag.decompose()
+
+                    # 处理图片 - 只下载真实图片（包含attachment）
+                    # 优先使用file/zoomfile属性，src可能是懒加载占位符
+                    for img in content_div.find_all('img'):
+                        img_url = img.get('file') or img.get('zoomfile') or img.get('src') or ''
+                        if img_url and 'attachment' in img_url:
+                            filename, img_data = self.download_image(img_url)
+                            if filename and img_data:
+                                img['src'] = f"images/{filename}"
+                                img['data-local'] = 'true'
+                            else:
+                                img.decompose()
+                        else:
+                            # 表情包或占位符，删除
+                            img.decompose()
+
+                    all_posts.append(content_div)
+
+        print(f"✓ 共爬取到 {len(all_posts)} 个帖子")
+        if self.images:
+            print(f"✓ 下载了 {len(self.images)} 张图片到本地")
+        return all_posts
+
+    def organize_chapters(self, post_list):
+        """
+        组织章节
+        重复章节号直接保留，不合并不重命名
+        返回: [(章节号, 章节标题, [帖子HTML列表]), ...]
+        """
+        organized_chapters = []
+        current_chapter_num = 0
+        current_chapter_title = "前言"
+        current_posts = []
+
+        print("\n正在分析章节结构...")
+
+        for post_idx, content_div in enumerate(post_list, 1):
+            chapter_num, chapter_title = self.detect_chapter_from_html(content_div)
+
+            if chapter_num:
+                # 识别到章节号，开始新章节
+                # 保存之前的章节
+                if current_posts:
+                    organized_chapters.append((current_chapter_num, current_chapter_title, current_posts))
+                    print(f"  ✓ {current_chapter_title}")
+
+                # 开始新章节（即使章节号重复也创建新章节）
+                current_chapter_num = chapter_num
+                current_chapter_title = chapter_title
+                current_posts = [content_div]
+            else:
+                # 没识别到章节号，合并到前一章
+                current_posts.append(content_div)
+
+        # 保存最后一章
+        if current_posts:
+            organized_chapters.append((current_chapter_num, current_chapter_title, current_posts))
+            print(f"  ✓ {current_chapter_title}")
+
+        print(f"\n✓ 共识别出 {len(organized_chapters)} 个章节")
+
+        # 统计重复章节
+        chapter_nums = [ch[0] for ch in organized_chapters]
+        duplicates = [num for num in set(chapter_nums) if chapter_nums.count(num) > 1]
+        if duplicates:
+            print(f"  ℹ 发现 {len(duplicates)} 个重复的章节号: {sorted(duplicates)}")
+            print(f"  ℹ 重复章节已按顺序保留（不合并）")
+
+        return organized_chapters
+
+    def html_to_epub_content(self, html_list):
+        """将HTML列表转换为EPUB内容，保留格式"""
+        parts = []
+
+        for idx, html_elem in enumerate(html_list):
+            if idx > 0:
+                # 帖子分隔符（前后留空行）
+                parts.append('<br/><br/><div class="separator">──────────────────────────────</div><br/><br/>')
+
+            content = self.process_html(html_elem)
+            parts.append(content)
+
+        return '\n'.join(parts)
+
+    def process_html(self, element):
+        """递归处理HTML，保留格式"""
+        result = []
+
+        for child in element.children:
+            if isinstance(child, NavigableString):
+                text = str(child).strip()
+                if text:
+                    # 不是在特殊标签内的文本，包装成段落
+                    result.append(text)
+            elif child.name == 'br':
+                result.append('<br/>')
+            elif child.name == 'img':
+                src = child.get('src', '')
+                if src and child.get('data-local'):  # 只显示成功下载的图片
+                    result.append(f'<br/><div class="img-container"><img src="{src}" alt=""/></div><br/>')
+            elif child.name in ['strong', 'b']:
+                inner = self.process_html(child)
+                if inner:
+                    result.append(f'<strong>{inner}</strong>')
+            elif child.name in ['em', 'i']:
+                inner = self.process_html(child)
+                if inner:
+                    result.append(f'<em>{inner}</em>')
+            elif child.name == 'a':
+                href = child.get('href', '')
+                if href:
+                    if href.startswith('/'):
+                        href = self.base_url + href
+                    inner = self.process_html(child)
+                    if inner:
+                        result.append(f'<a href="{href}">{inner}</a>')
+            elif child.name in ['p', 'div']:
+                inner = self.process_html(child)
+                if inner.strip():
+                    result.append(f'<p>{inner}</p>')
+            elif child.name in ['font', 'span']:
+                result.append(self.process_html(child))
+            else:
+                result.append(self.process_html(child))
+
+        return ''.join(result)
+
+    def create_epub(self, post_list, title, author, output_file):
+        """创建EPUB文件"""
+        print(f"\n正在生成EPUB: {output_file}")
+
+        organized_chapters = self.organize_chapters(post_list)
+
+        book = epub.EpubBook()
+        book.set_identifier(f'yamibo_{title}')
+        book.set_title(title)
+        book.set_language('zh')
+        book.add_author(author)
+
+        # 添加本地下载的图片到EPUB
+        print(f"正在将 {len(self.images)} 张图片嵌入EPUB...")
+        for img_url, (filename, img_data) in self.images.items():
+            img_item = epub.EpubItem(
+                uid=filename.replace('.', '_').replace('-', '_'),
+                file_name=f"images/{filename}",
+                media_type=self.get_image_media_type(filename),
+                content=img_data
+            )
+            book.add_item(img_item)
+
+        # 创建章节
+        epub_chapters = []
+        for idx, (chapter_num, chapter_title, html_list) in enumerate(organized_chapters):
+            # 使用序号作为文件名，保持顺序
+            file_name = f'chapter_{idx:04d}.xhtml'
+
+            chapter = epub.EpubHtml(
+                title=chapter_title,
+                file_name=file_name,
+                lang='zh'
+            )
+
+            # 转换HTML内容
+            content = self.html_to_epub_content(html_list)
+            chapter.content = f'<h2>{chapter_title}</h2>\n{content}'
+
+            book.add_item(chapter)
+            epub_chapters.append(chapter)
+
+        book.toc = tuple(epub_chapters)
+        book.add_item(epub.EpubNcx())
+        book.add_item(epub.EpubNav())
+
+        # CSS样式
+        style = '''
+        body {
+            font-family: "Microsoft YaHei", "Noto Sans CJK SC", Arial, sans-serif;
+            line-height: 1.8;
+            margin: 1em;
+        }
+        h2 {
+            text-align: center;
+            margin: 2em 0 1.5em 0;
+            font-size: 1.5em;
+            color: #333;
+            font-weight: bold;
+        }
+        p {
+            margin: 0.8em 0;
+            text-indent: 0;
+        }
+        .separator {
+            text-align: center;
+            color: #999;
+            margin: 2em 0;
+            letter-spacing: 0.2em;
+            font-size: 0.9em;
+        }
+        .img-container {
+            text-align: center;
+            margin: 1.5em 0;
+        }
+        img {
+            max-width: 100%;
+            height: auto;
+            display: inline-block;
+        }
+        strong, b {
+            font-weight: bold;
+        }
+        em, i {
+            font-style: italic;
+        }
+        a {
+            color: #0066cc;
+            text-decoration: underline;
+        }
+        br {
+            display: block;
+            margin: 0.3em 0;
+            content: " ";
+        }
+        '''
+        nav_css = epub.EpubItem(
+            uid="style_nav",
+            file_name="style/nav.css",
+            media_type="text/css",
+            content=style
+        )
+        book.add_item(nav_css)
+
+        book.spine = ['nav'] + epub_chapters
+
+        epub.write_epub(output_file, book)
+        print(f"\n✓ EPUB已生成: {output_file}")
+
+    def get_image_media_type(self, filename):
+        """获取图片MIME类型"""
+        ext = filename.split('.')[-1].lower()
+        types = {
+            'jpg': 'image/jpeg',
+            'jpeg': 'image/jpeg',
+            'png': 'image/png',
+            'gif': 'image/gif',
+            'webp': 'image/webp'
+        }
+        return types.get(ext, 'image/jpeg')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Yamibo论坛小说爬虫，生成EPUB')
+    parser.add_argument('url', help='帖子URL')
+    parser.add_argument('-u', '--username', required=True, help='论坛用户名')
+    parser.add_argument('-p', '--password', required=True, help='论坛密码')
+    parser.add_argument('-a', '--author-id', default=None, help='作者用户ID（默认：楼主ID）')
+    parser.add_argument('-o', '--output', help='输出EPUB路径（默认：yamibo_thread_<tid>_<帖子名>.epub）')
+    parser.add_argument('--title', help='EPUB书名（默认：帖子标题）')
+    parser.add_argument('--author', help='EPUB作者字段（默认：楼主用户名）')
+    args = parser.parse_args()
+
+    scraper = YamiboScraper(args.username, args.password)
+    scraper.login()
+
+    # author_id 优先级：-a 选项 > URL 中的 authorid= > 楼主 ID（None 时在 scrape 内自动解析）
+    url_author_id = re.search(r'authorid=(\d+)', args.url)
+    pre_author_id = args.author_id or (url_author_id.group(1) if url_author_id else None)
+
+    posts = scraper.scrape_post_content(args.url, pre_author_id)
+    # get_thread_pages 已在 scrape 内运行，thread_title/op_id/op_name 已填充
+
+    thread_title = scraper.thread_title or ''
+    op_name = scraper.op_name or ''
+
+    # 用于文件名的安全标题（去除特殊字符）
+    tid_match = re.search(r'tid=(\d+)', args.url) or re.search(r'/thread-(\d+)-', args.url)
+    tid = tid_match.group(1) if tid_match else 'unknown'
+    safe_title = re.sub(r'[\\/*?:"<>|]', '', thread_title).strip() if thread_title else tid
+    default_name = f"yamibo_thread_{tid}_{safe_title}"
+
+    title = args.title or thread_title or default_name
+    output_file = args.output or f"{default_name}.epub"
+    epub_author = args.author or op_name or 'yamibo用户'
+
+    if not posts:
+        print("未能爬取到任何内容")
+        return
+
+    scraper.create_epub(
+        post_list=posts,
+        title=title,
+        author=epub_author,
+        output_file=output_file
+    )
+
+    print(f"\n完成！EPUB文件已保存到: {output_file}")
+    print(f"   共 {len(posts)} 个帖子")
+    print(f"   含 {len(scraper.images)} 张图片")
+
+
+if __name__ == '__main__':
+    main()
