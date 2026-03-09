@@ -31,8 +31,33 @@ class YamiboScraper:
         self.cache_dir = '/tmp/yamibo_cache'
         os.makedirs(self.cache_dir, exist_ok=True)
 
+    def _calculate_aliyun_waf_cookie(self, arg1):
+        """破解阿里云 WAF 的 acw_sc__v2 生成算法"""
+        m = [15, 35, 29, 24, 33, 16, 1, 38, 10, 9, 19, 31, 40, 27, 22, 23, 25, 13, 6, 11, 39, 18, 20, 8, 14, 21, 32, 26, 2, 30, 7, 4, 17, 5, 3, 28, 34, 37, 12, 36]
+        
+        q = [''] * 40
+        for i in range(min(len(arg1), 40)):
+            for j in range(40):
+                if m[j] == i + 1:
+                    q[j] = arg1[i]
+        
+        u = "".join(q)
+        p = "3000176000856006061501533003690027800375"
+        
+        v = ""
+        for i in range(0, min(len(u), len(p)), 2):
+            hex_u = int(u[i:i+2], 16)
+            hex_p = int(p[i:i+2], 16)
+            xor_val = hex_u ^ hex_p
+            hex_str = hex(xor_val)[2:]
+            if len(hex_str) == 1:
+                hex_str = '0' + hex_str
+            v += hex_str
+            
+        return v
+
     def _fetch_page(self, url):
-        """获取页面HTML，优先读取 /tmp/yamibo_cache/ 缓存"""
+        """获取页面HTML，优先读取 /tmp/yamibo_cache/ 缓存。遇到WAF拦截自动破解。"""
         url_hash = hashlib.md5(url.encode()).hexdigest()
         cache_file = os.path.join(self.cache_dir, f"{url_hash}.html")
 
@@ -42,43 +67,75 @@ class YamiboScraper:
 
         response = self.session.get(url)
         html = response.text
+
+        # ================= 新增：阿里云 WAF 拦截处理 =================
+        if 'arg1=' in html and 'acw_sc__v2' in html:
+            match = re.search(r"var\s+arg1\s*=\s*'([A-Z0-9]+)'", html)
+            if match:
+                print("  [!] 触发反爬虫安全验证，正在自动计算 Cookie...")
+                arg1 = match.group(1)
+                acw_sc_v2 = self._calculate_aliyun_waf_cookie(arg1)
+                
+                # 设置域名为 bbs.yamibo.com 确保 Cookie 生效
+                self.session.cookies.set('acw_sc__v2', acw_sc_v2, domain='bbs.yamibo.com')
+                
+                response = self.session.get(url)
+                html = response.text
+                print("  [✓] 验证通过！")
+        # ==============================================================
+
         with open(cache_file, 'w', encoding='utf-8') as f:
             f.write(html)
         return html
 
     def login(self):
-        """登录yamibo论坛"""
-        print("正在登录...")
+            """登录yamibo论坛，包含WAF预处理和结果验证"""
+            print("正在初始化网络连接并获取 WAF 通行证...")
+            
+            # 1. 先访问一次带随机时间戳的首页，强制不走缓存，主动触发并解决 WAF 拦截
+            # 这一步执行完后，self.session 里就会带上合法的 acw_sc__v2 Cookie 了
+            self._fetch_page(f"{self.base_url}/forum.php?_t={int(time.time())}")
 
-        login_page = self.session.get(f'{self.base_url}/member.php?mod=logging&action=login')
-        soup = BeautifulSoup(login_page.text, 'lxml')
+            print("正在登录论坛...")
+            login_page = self.session.get(f'{self.base_url}/member.php?mod=logging&action=login')
+            soup = BeautifulSoup(login_page.text, 'lxml')
 
-        formhash = soup.find('input', {'name': 'formhash'})
-        formhash_value = formhash['value'] if formhash else ''
+            formhash = soup.find('input', {'name': 'formhash'})
+            formhash_value = formhash['value'] if formhash else ''
 
-        login_data = {
-            'formhash': formhash_value,
-            'referer': self.base_url,
-            'loginfield': 'username',
-            'username': self.username,
-            'password': self.password,
-            'questionid': 0,
-            'answer': '',
-            'loginsubmit': 'true'
-        }
+            if not formhash_value:
+                print("  [✗] 警告：无法获取 formhash，页面结构可能改变或拦截仍在继续。")
 
-        response = self.session.post(
-            f'{self.base_url}/member.php?mod=logging&action=login&loginsubmit=yes&infloat=yes&lssubmit=yes&inajax=1',
-            data=login_data
-        )
+            login_data = {
+                'formhash': formhash_value,
+                'referer': self.base_url,
+                'loginfield': 'username',
+                'username': self.username,
+                'password': self.password,
+                'questionid': 0,
+                'answer': '',
+                'loginsubmit': 'true'
+            }
 
-        # 等待登录完成
-        time.sleep(2)
+            # 发送登录请求
+            response = self.session.post(
+                f'{self.base_url}/member.php?mod=logging&action=login&loginsubmit=yes&infloat=yes&lssubmit=yes&inajax=1',
+                data=login_data
+            )
 
-        # 简化检测：只要登录POST没报错就认为成功
-        # 实际能否访问数据会在爬取时验证
-        print(f"✓ 登录请求已发送")
-        return True
+            time.sleep(2)
+
+            # 2. 严格验证是否登录成功
+            # Yamibo 登录成功后，返回的 XML/HTML 中通常包含用户名或 "succeed" 字样
+            if self.username in response.text or "succeed" in response.text or "欢迎您回来" in response.text:
+                print(f"  [✓] 登录成功！欢迎, {self.username}")
+                return True
+            else:
+                print("  [✗] 登录失败！请检查账号密码。论坛返回的信息：")
+                # 把 HTML 里的纯文本错误信息提取出来打印，方便排错
+                error_soup = BeautifulSoup(response.text, 'lxml')
+                print(f"      {error_soup.get_text()[:100].strip()}")
+                return False
 
     def _make_page_url(self, base_url, page_num):
         """生成指定页码的URL，兼容两种格式"""
@@ -676,11 +733,16 @@ def main():
     thread_title = scraper.thread_title or ''
     op_name = scraper.op_name or ''
 
+    # ================= 新增：从输入的 URL 中提取起始页码 =================
+    page_match = re.search(r'thread-\d+-(\d+)-\d+\.html', args.url) or re.search(r'[?&]page=(\d+)', args.url)
+    start_page = int(page_match.group(1)) if page_match else 1
+    # ====================================================================
+
     # 用于文件名的安全标题（去除特殊字符）
     tid_match = re.search(r'tid=(\d+)', args.url) or re.search(r'/thread-(\d+)-', args.url)
     tid = tid_match.group(1) if tid_match else 'unknown'
     safe_title = re.sub(r'[\\/*?:"<>|]', '', thread_title).strip() if thread_title else tid
-    default_name = f"yamibo_thread_{tid}_{safe_title}"
+    default_name = f"yamibo_thread_{tid}_P{start_page}_{safe_title}"
 
     title = args.title or thread_title or default_name
     output_file = args.output or f"{default_name}.epub"
