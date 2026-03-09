@@ -149,26 +149,16 @@ class YamiboScraper:
         return f"{cleaned}{sep}page={page_num}"
 
     def get_thread_pages(self, thread_url):
-        """获取从当前页开始的所有页面URL，同时从首页soup中提取帖子标题和楼主信息"""
+        """获取从当前页开始的所有页面URL，同时准确定位帖子标题和楼主信息"""
         print(f"正在分析帖子: {thread_url}")
         soup = BeautifulSoup(self._fetch_page(thread_url), 'lxml')
 
-        # 从首页soup提取帖子标题和楼主信息（避免重复请求）
+        # 1. 提取帖子标题
         title_tag = soup.find('title')
         raw_title = title_tag.get_text().strip() if title_tag else ''
         self.thread_title = raw_title.split('-')[0].strip() if '-' in raw_title else raw_title
 
-        self.op_id, self.op_name = '', ''
-        first_post = soup.find('div', id=re.compile(r'^post_\d+'))
-        if first_post:
-            author_link = first_post.find('a', href=re.compile(r'uid[=-]\d+'))
-            if author_link:
-                uid_match = re.search(r'uid[=-](\d+)', author_link.get('href', ''))
-                if uid_match:
-                    self.op_id = uid_match.group(1)
-                self.op_name = author_link.get_text().strip()
-
-        # 若当前页非第1页，另外请求第1页获取楼主信息
+        # 2. 判断当前你输入的是第几页
         m = re.search(r'thread-\d+-(\d+)-\d+\.html', thread_url)
         if m:
             start_page = int(m.group(1))
@@ -176,12 +166,24 @@ class YamiboScraper:
             m = re.search(r'[?&]page=(\d+)', thread_url)
             start_page = int(m.group(1)) if m else 1
 
-        if start_page > 1 and not self.op_id:
+        self.op_id, self.op_name = '', ''
+
+        # 3. 核心修复：如果是第1页，直接在当前页面找1楼当楼主
+        if start_page == 1:
+            first_post = soup.find('div', id=re.compile(r'^post_\d+'))
+            if first_post:
+                author_link = first_post.find('a', href=re.compile(r'uid[=-]\d+'))
+                if author_link:
+                    uid_match = re.search(r'uid[=-](\d+)', author_link.get('href', ''))
+                    if uid_match:
+                        self.op_id = uid_match.group(1)
+                    self.op_name = author_link.get_text().strip()
+
+        # 4. 如果不是第1页，强制后台去第1页提取真楼主！
+        else:
+            print("  [ℹ] 当前不是第一页，正在后台静默请求第 1 页以获取真正的楼主 ID...")
             page1_url = self._make_page_url(thread_url, 1)
             s1 = BeautifulSoup(self._fetch_page(page1_url), 'lxml')
-            title_tag = s1.find('title')
-            raw_title = title_tag.get_text().strip() if title_tag else ''
-            self.thread_title = raw_title.split('-')[0].strip() if '-' in raw_title else raw_title
             first_post = s1.find('div', id=re.compile(r'^post_\d+'))
             if first_post:
                 author_link = first_post.find('a', href=re.compile(r'uid[=-]\d+'))
@@ -193,7 +195,7 @@ class YamiboScraper:
 
         pages = [thread_url]
 
-        # 检测最大页码
+        # 5. 检测最大页码（逻辑保持不变）
         max_page = start_page
         pagination = soup.find('div', class_='pg')
         if pagination:
@@ -204,7 +206,6 @@ class YamiboScraper:
                 if pm:
                     max_page = int(pm.group(1))
             if max_page == start_page:
-                # 没有 last 链接时，从页码数字链接中找最大值
                 for a in pagination.find_all('a'):
                     href = a.get('href', '')
                     pm = re.search(r'thread-\d+-(\d+)-\d+\.html', href) or re.search(r'page=(\d+)', href)
@@ -212,7 +213,7 @@ class YamiboScraper:
                         max_page = max(max_page, int(pm.group(1)))
 
         if max_page > start_page:
-            print(f"发现 {max_page} 页内容，从第 {start_page} 页开始")
+            print(f"发现 {max_page} 页内容，从第 {start_page} 页开始抓取")
         else:
             print(f"共 {max_page} 页内容")
 
