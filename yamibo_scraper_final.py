@@ -148,7 +148,7 @@ class YamiboScraper:
         sep = '&' if '?' in cleaned else '?'
         return f"{cleaned}{sep}page={page_num}"
 
-    def get_thread_pages(self, thread_url):
+    def get_thread_pages(self, thread_url, pre_author_id=None):
         """获取从当前页开始的所有页面URL，同时准确定位帖子标题和楼主信息"""
         print(f"正在分析帖子: {thread_url}")
         soup = BeautifulSoup(self._fetch_page(thread_url), 'lxml')
@@ -168,34 +168,42 @@ class YamiboScraper:
 
         self.op_id, self.op_name = '', ''
 
-        # 3. 核心修复：如果是第1页，直接在当前页面找1楼当楼主
-        if start_page == 1:
-            first_post = soup.find('div', id=re.compile(r'^post_\d+'))
-            if first_post:
-                author_link = first_post.find('a', href=re.compile(r'uid[=-]\d+'))
-                if author_link:
-                    uid_match = re.search(r'uid[=-](\d+)', author_link.get('href', ''))
-                    if uid_match:
-                        self.op_id = uid_match.group(1)
-                    self.op_name = author_link.get_text().strip()
-
-        # 4. 如果不是第1页，强制后台去第1页提取真楼主！
+        # 3. 核心优化：如果已经明确了 author_id，直接用！不用再去查了。
+        if pre_author_id:
+            self.op_id = pre_author_id
+            print(f"  [ℹ] 已从 URL 或参数中获取到指定作者 ID ({self.op_id})，跳过楼主身份抓取。")
+            # 既然是只看该作者的页面，当前页肯定有他的回帖，顺手把作者名字捞出来
+            author_link = soup.find('a', href=re.compile(rf'uid[=-]{self.op_id}'))
+            if author_link:
+                self.op_name = author_link.get_text().strip()
+                
+        # 4. 如果没有明确作者，再去乖乖找楼主
         else:
-            print("  [ℹ] 当前不是第一页，正在后台静默请求第 1 页以获取真正的楼主 ID...")
-            page1_url = self._make_page_url(thread_url, 1)
-            s1 = BeautifulSoup(self._fetch_page(page1_url), 'lxml')
-            first_post = s1.find('div', id=re.compile(r'^post_\d+'))
-            if first_post:
-                author_link = first_post.find('a', href=re.compile(r'uid[=-]\d+'))
-                if author_link:
-                    uid_match = re.search(r'uid[=-](\d+)', author_link.get('href', ''))
-                    if uid_match:
-                        self.op_id = uid_match.group(1)
-                    self.op_name = author_link.get_text().strip()
+            if start_page == 1:
+                first_post = soup.find('div', id=re.compile(r'^post_\d+'))
+                if first_post:
+                    author_link = first_post.find('a', href=re.compile(r'uid[=-]\d+'))
+                    if author_link:
+                        uid_match = re.search(r'uid[=-](\d+)', author_link.get('href', ''))
+                        if uid_match:
+                            self.op_id = uid_match.group(1)
+                        self.op_name = author_link.get_text().strip()
+            else:
+                print("  [ℹ] 当前不是第一页，正在后台静默请求第 1 页以获取真正的楼主 ID...")
+                page1_url = self._make_page_url(thread_url, 1)
+                s1 = BeautifulSoup(self._fetch_page(page1_url), 'lxml')
+                first_post = s1.find('div', id=re.compile(r'^post_\d+'))
+                if first_post:
+                    author_link = first_post.find('a', href=re.compile(r'uid[=-]\d+'))
+                    if author_link:
+                        uid_match = re.search(r'uid[=-](\d+)', author_link.get('href', ''))
+                        if uid_match:
+                            self.op_id = uid_match.group(1)
+                        self.op_name = author_link.get_text().strip()
 
         pages = [thread_url]
 
-        # 5. 检测最大页码（逻辑保持不变）
+        # 5. 检测最大页码
         max_page = start_page
         pagination = soup.find('div', class_='pg')
         if pagination:
@@ -414,7 +422,7 @@ class YamiboScraper:
 
     def scrape_post_content(self, thread_url, author_id=None):
         """爬取所有帖子。author_id 为 None 时自动使用楼主ID"""
-        pages = self.get_thread_pages(thread_url)  # 同时填充 self.op_id / self.op_name / self.thread_title
+        pages = self.get_thread_pages(thread_url, pre_author_id=author_id)
 
         if author_id is None:
             author_id = self.op_id
