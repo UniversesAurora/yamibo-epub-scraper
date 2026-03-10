@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 """
-Yamibo小说爬虫 - 最终版
-严格按照需求实现
+Yamibo 小说爬虫
 """
 import argparse
 import hashlib
 import os
 import re
 import requests
+import sys
 from bs4 import BeautifulSoup, NavigableString
 from ebooklib import epub
 import time
-import hashlib
 from urllib.parse import urljoin
 
 
 class YamiboScraper:
-    def __init__(self, username, password):
+    def __init__(self, username, password, save_html=False):
         self.username = username
         self.password = password
         self.session = requests.Session()
@@ -28,8 +27,12 @@ class YamiboScraper:
         self.thread_title = ''
         self.op_id = ''
         self.op_name = ''
-        self.cache_dir = '/tmp/yamibo_cache'
-        os.makedirs(self.cache_dir, exist_ok=True)
+        self.save_html = save_html
+        if save_html:
+            # HTML 保存到脚本所在目录的 ./html/ 下
+            script_path = os.path.dirname(os.path.abspath(sys.argv[0]))
+            self.html_dir = os.path.join(script_path, 'html')
+            os.makedirs(self.html_dir, exist_ok=True)
 
     def _calculate_aliyun_waf_cookie(self, arg1):
         """破解阿里云 WAF 的 acw_sc__v2 生成算法"""
@@ -57,35 +60,33 @@ class YamiboScraper:
         return v
 
     def _fetch_page(self, url):
-        """获取页面HTML，优先读取 /tmp/yamibo_cache/ 缓存。遇到WAF拦截自动破解。"""
-        url_hash = hashlib.md5(url.encode()).hexdigest()
-        cache_file = os.path.join(self.cache_dir, f"{url_hash}.html")
-
-        if os.path.exists(cache_file):
-            with open(cache_file, 'r', encoding='utf-8') as f:
-                return f.read()
-
+        """获取页面HTML，遇到WAF拦截自动破解。如果启用save_html，保存到./html/目录"""
         response = self.session.get(url)
         html = response.text
 
-        # ================= 新增：阿里云 WAF 拦截处理 =================
+        # ================= 阿里云 WAF 拦截处理 =================
         if 'arg1=' in html and 'acw_sc__v2' in html:
             match = re.search(r"var\s+arg1\s*=\s*'([A-Z0-9]+)'", html)
             if match:
                 print("  [!] 触发反爬虫安全验证，正在自动计算 Cookie...")
                 arg1 = match.group(1)
                 acw_sc_v2 = self._calculate_aliyun_waf_cookie(arg1)
-                
+
                 # 设置域名为 bbs.yamibo.com 确保 Cookie 生效
                 self.session.cookies.set('acw_sc__v2', acw_sc_v2, domain='bbs.yamibo.com')
-                
+
                 response = self.session.get(url)
                 html = response.text
                 print("  [✓] 验证通过！")
-        # ==============================================================
+        # =============================================================
 
-        with open(cache_file, 'w', encoding='utf-8') as f:
-            f.write(html)
+        # 如果启用save_html，保存HTML到./html/目录
+        if self.save_html:
+            url_hash = hashlib.md5(url.encode()).hexdigest()
+            cache_file = os.path.join(self.html_dir, f"{url_hash}.html")
+            with open(cache_file, 'w', encoding='utf-8') as f:
+                f.write(html)
+
         return html
 
     def login(self):
@@ -727,9 +728,10 @@ def main():
     parser.add_argument('-o', '--output', help='输出EPUB路径（默认：yamibo_thread_<tid>_<帖子名>.epub）')
     parser.add_argument('-t', '--title', help='EPUB书名（默认：帖子标题）')
     parser.add_argument('-A', '--author', help='EPUB作者字段（默认：楼主用户名）')
+    parser.add_argument('--save-html', action='store_true', help='保存HTML到./html/目录（用于调试）')
     args = parser.parse_args()
 
-    scraper = YamiboScraper(args.username, args.password)
+    scraper = YamiboScraper(args.username, args.password, save_html=args.save_html)
     scraper.login()
 
     # author_id 优先级：-a 选项 > URL 中的 authorid= > 楼主 ID（None 时在 scrape 内自动解析）
