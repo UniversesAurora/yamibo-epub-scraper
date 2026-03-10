@@ -725,8 +725,8 @@ def main():
     parser.add_argument('-p', '--password', required=True, help='论坛密码')
     parser.add_argument('-a', '--author-id', default=None, help='作者用户ID（默认：楼主ID）')
     parser.add_argument('-o', '--output', help='输出EPUB路径（默认：yamibo_thread_<tid>_<帖子名>.epub）')
-    parser.add_argument('--title', help='EPUB书名（默认：帖子标题）')
-    parser.add_argument('--author', help='EPUB作者字段（默认：楼主用户名）')
+    parser.add_argument('-t', '--title', help='EPUB书名（默认：帖子标题）')
+    parser.add_argument('-A', '--author', help='EPUB作者字段（默认：楼主用户名）')
     args = parser.parse_args()
 
     scraper = YamiboScraper(args.username, args.password)
