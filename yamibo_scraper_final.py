@@ -15,7 +15,7 @@ from urllib.parse import urljoin
 
 
 class YamiboScraper:
-    def __init__(self, username, password, save_html=False):
+    def __init__(self, username, password, save_html, tid):
         self.username = username
         self.password = password
         self.session = requests.Session()
@@ -27,11 +27,12 @@ class YamiboScraper:
         self.thread_title = ''
         self.op_id = ''
         self.op_name = ''
+        self.tid = tid
         self.save_html = save_html
+        # HTML 保存到脚本所在目录的 ./html/ 下
+        script_path = os.path.dirname(os.path.abspath(sys.argv[0]))
+        self.html_dir = os.path.join(script_path, 'html')
         if save_html:
-            # HTML 保存到脚本所在目录的 ./html/ 下
-            script_path = os.path.dirname(os.path.abspath(sys.argv[0]))
-            self.html_dir = os.path.join(script_path, 'html')
             os.makedirs(self.html_dir, exist_ok=True)
 
     def _calculate_aliyun_waf_cookie(self, arg1):
@@ -60,12 +61,15 @@ class YamiboScraper:
         return v
 
     def _fetch_page(self, url):
-        """获取页面HTML，遇到WAF拦截自动破解。如果启用save_html，保存到./html/目录"""
+        """获取页面HTML，遇到WAF拦截自动破解。返回HTML字符串"""
         response = self.session.get(url)
         html = response.text
 
         # ================= 阿里云 WAF 拦截处理 =================
         if 'arg1=' in html and 'acw_sc__v2' in html:
+            # 保存拦截页
+            self._save_debug_html("waf_block.html", html)
+
             match = re.search(r"var\s+arg1\s*=\s*'([A-Z0-9]+)'", html)
             if match:
                 print("  [!] 触发反爬虫安全验证，正在自动计算 Cookie...")
@@ -80,14 +84,15 @@ class YamiboScraper:
                 print("  [✓] 验证通过！")
         # =============================================================
 
-        # 如果启用save_html，保存HTML到./html/目录
-        if self.save_html:
-            url_hash = hashlib.md5(url.encode()).hexdigest()
-            cache_file = os.path.join(self.html_dir, f"{url_hash}.html")
-            with open(cache_file, 'w', encoding='utf-8') as f:
-                f.write(html)
-
         return html
+
+    def _save_debug_html(self, filename, html_content):
+        """辅助方法：将指定的HTML内容保存到目录中"""
+        if not self.save_html:
+            return
+        filepath = os.path.join(self.html_dir, f"{self.tid}_{filename}")
+        with open(filepath, 'w', encoding='utf-8') as f:
+            f.write(html_content)
 
     def login(self):
             """登录yamibo论坛，包含WAF预处理和结果验证"""
@@ -95,10 +100,12 @@ class YamiboScraper:
             
             # 1. 先访问一次带随机时间戳的首页，强制不走缓存，主动触发并解决 WAF 拦截
             # 这一步执行完后，self.session 里就会带上合法的 acw_sc__v2 Cookie 了
-            self._fetch_page(f"{self.base_url}/forum.php?_t={int(time.time())}")
+            waf_html = self._fetch_page(f"{self.base_url}/forum.php?_t={int(time.time())}")
+            self._save_debug_html("waf_check.html", waf_html)
 
             print("正在登录论坛...")
             login_page = self.session.get(f'{self.base_url}/member.php?mod=logging&action=login')
+            self._save_debug_html("login_form.html", login_page.text)
             soup = BeautifulSoup(login_page.text, 'lxml')
 
             formhash = soup.find('input', {'name': 'formhash'})
@@ -123,6 +130,7 @@ class YamiboScraper:
                 f'{self.base_url}/member.php?mod=logging&action=login&loginsubmit=yes&infloat=yes&lssubmit=yes&inajax=1',
                 data=login_data
             )
+            self._save_debug_html("login_result.html", response.text)
 
             time.sleep(2)
 
@@ -152,7 +160,9 @@ class YamiboScraper:
     def get_thread_pages(self, thread_url, pre_author_id=None):
         """获取从当前页开始的所有页面URL，同时准确定位帖子标题和楼主信息"""
         print(f"正在分析帖子: {thread_url}")
-        soup = BeautifulSoup(self._fetch_page(thread_url), 'lxml')
+        thread_html = self._fetch_page(thread_url)
+        self._save_debug_html("thread_page.html", thread_html)
+        soup = BeautifulSoup(thread_html, 'lxml')
 
         # 1. 提取帖子标题
         title_tag = soup.find('title')
@@ -192,7 +202,9 @@ class YamiboScraper:
             else:
                 print("  [ℹ] 当前不是第一页，正在后台静默请求第 1 页以获取真正的楼主 ID...")
                 page1_url = self._make_page_url(thread_url, 1)
-                s1 = BeautifulSoup(self._fetch_page(page1_url), 'lxml')
+                page1_html = self._fetch_page(page1_url)
+                self._save_debug_html("page1.html", page1_html)
+                s1 = BeautifulSoup(page1_html, 'lxml')
                 first_post = s1.find('div', id=re.compile(r'^post_\d+'))
                 if first_post:
                     author_link = first_post.find('a', href=re.compile(r'uid[=-]\d+'))
@@ -437,7 +449,9 @@ class YamiboScraper:
             print(f"正在爬取第 {idx}/{len(pages)} 页...")
             time.sleep(1)
 
-            soup = BeautifulSoup(self._fetch_page(page_url), 'lxml')
+            page_html = self._fetch_page(page_url)
+            self._save_debug_html(f"page_{idx}.html", page_html)
+            soup = BeautifulSoup(page_html, 'lxml')
 
             posts = soup.find_all('div', id=re.compile(r'^post_\d+'))
 
@@ -731,7 +745,11 @@ def main():
     parser.add_argument('--save-html', action='store_true', help='保存HTML到./html/目录（用于调试）')
     args = parser.parse_args()
 
-    scraper = YamiboScraper(args.username, args.password, save_html=args.save_html)
+    # 先解析 tid，用于初始化爬虫
+    tid_match = re.search(r'tid=(\d+)', args.url) or re.search(r'/thread-(\d+)-', args.url)
+    tid = tid_match.group(1) if tid_match else 'unknown'
+
+    scraper = YamiboScraper(args.username, args.password, save_html=args.save_html, tid=tid)
     scraper.login()
 
     # author_id 优先级：-a 选项 > URL 中的 authorid= > 楼主 ID（None 时在 scrape 内自动解析）
@@ -750,8 +768,6 @@ def main():
     # ====================================================================
 
     # 用于文件名的安全标题（去除特殊字符）
-    tid_match = re.search(r'tid=(\d+)', args.url) or re.search(r'/thread-(\d+)-', args.url)
-    tid = tid_match.group(1) if tid_match else 'unknown'
     safe_title = re.sub(r'[\\/*?:"<>|]', '', thread_title).strip() if thread_title else tid
     default_name = f"yamibo_thread_{tid}_P{start_page}_{safe_title}"
 
