@@ -23,7 +23,7 @@ class YamiboScraper:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         })
         self.base_url = 'https://bbs.yamibo.com'
-        self.images = {}  # {url: (filename, binary_data)}
+        self.images = {}  # 缓存已下载图片: {url: (filename, binary_data)}
         self.thread_title = ''
         self.op_id = ''
         self.op_name = ''
@@ -37,7 +37,7 @@ class YamiboScraper:
             os.makedirs(self.html_dir, exist_ok=True)
 
     def _calculate_aliyun_waf_cookie(self, arg1):
-        """破解阿里云 WAF 的 acw_sc__v2 生成算法"""
+        # 破解阿里云 WAF 的 acw_sc__v2 生成算法
         m = [15, 35, 29, 24, 33, 16, 1, 38, 10, 9, 19, 31, 40, 27, 22, 23, 25, 13, 6, 11, 39, 18, 20, 8, 14, 21, 32, 26, 2, 30, 7, 4, 17, 5, 3, 28, 34, 37, 12, 36]
         
         q = [''] * 40
@@ -62,13 +62,13 @@ class YamiboScraper:
         return v
 
     def _fetch_page(self, url):
-        """获取页面HTML，遇到WAF拦截自动破解。返回HTML字符串"""
+        # 获取页面 HTML，遇到 WAF 拦截自动解密绕过。返回 HTML 字符串
         response = self.session.get(url)
         html = response.text
 
-        # ================= 阿里云 WAF 拦截处理 =================
+        # 阿里云 WAF 拦截处理
         if 'arg1=' in html and 'acw_sc__v2' in html:
-            # 保存拦截页
+            # 保存拦截页用于调试
             self._save_debug_html("waf_block.html", html)
 
             match = re.search(r"var\s+arg1\s*=\s*'([A-Z0-9]+)'", html)
@@ -83,12 +83,11 @@ class YamiboScraper:
                 response = self.session.get(url)
                 html = response.text
                 print("  [✓] 验证通过！")
-        # =============================================================
 
         return html
 
     def _save_debug_html(self, filename, html_content):
-        """辅助方法：将指定的HTML内容保存到目录中"""
+        # 辅助方法：将指定的 HTML 内容保存到调试目录中
         if not self.save_html:
             return
         filepath = os.path.join(self.html_dir, f"{self.tid}_{filename}")
@@ -96,11 +95,11 @@ class YamiboScraper:
             f.write(html_content)
 
     def login(self):
-            """登录yamibo论坛，包含WAF预处理和结果验证"""
+            # 登录 Yamibo 论坛，包含 WAF 预处理和结果验证
             print("正在初始化网络连接并获取 WAF 通行证...")
             
-            # 1. 先访问一次带随机时间戳的首页，强制不走缓存，主动触发并解决 WAF 拦截
-            # 这一步执行完后，self.session 里就会带上合法的 acw_sc__v2 Cookie 了
+            # 访问带随机时间戳的首页以强制刷新，主动触发并处理 WAF 验证
+            # 执行完成后 session 将携带有效的 acw_sc__v2 Cookie
             waf_html = self._fetch_page(f"{self.base_url}/forum.php?_t={int(time.time())}")
             self._save_debug_html("waf_check.html", waf_html)
 
@@ -135,41 +134,41 @@ class YamiboScraper:
 
             time.sleep(2)
 
-            # 2. 严格验证是否登录成功
-            # Yamibo 登录成功后，返回的 XML/HTML 中通常包含用户名或 "succeed" 字样
+            # 验证登录结果
+            # 登录成功后，响应内容中通常包含用户名或 "succeed" 字样
             if self.username in response.text or "succeed" in response.text or "欢迎您回来" in response.text:
                 print(f"  [✓] 登录成功！欢迎, {self.username}")
                 return True
             else:
                 print("  [✗] 登录失败！请检查账号密码。论坛返回的信息：")
-                # 把 HTML 里的纯文本错误信息提取出来打印，方便排错
+                # 提取 HTML 纯文本错误信息，方便调试
                 error_soup = BeautifulSoup(response.text, 'lxml')
                 print(f"      {error_soup.get_text()[:100].strip()}")
                 return False
 
     def _make_page_url(self, base_url, page_num):
-        """生成指定页码的URL，兼容两种格式"""
-        # 格式1: /thread-{tid}-{page}-{n}.html
+        # 生成指定页码的 URL，兼容两种链接格式
+        # 格式 1: /thread-{tid}-{page}-{n}.html
         if re.search(r'thread-\d+-\d+-\d+\.html', base_url):
             return re.sub(r'(/thread-\d+)-\d+(-\d+\.html)', rf'\1-{page_num}\2', base_url)
-        # 格式2: forum.php?...&page=n&...
+        # 格式 2: forum.php?...&page=n&...
         cleaned = re.sub(r'([?&])page=\d+&?', lambda m: m.group(1) if m.group(0).endswith('&') else '', base_url)
         cleaned = cleaned.rstrip('?&')
         sep = '&' if '?' in cleaned else '?'
         return f"{cleaned}{sep}page={page_num}"
 
     def get_thread_pages(self, thread_url, pre_author_id=None):
-        """获取从当前页开始的所有页面URL，同时准确定位帖子标题和楼主信息"""
+        # 获取待抓取的页面 URL 列表，并定位帖子标题和楼主信息
         print(f"正在分析帖子: {thread_url}")
         thread_html = self._fetch_page(thread_url)
         soup = BeautifulSoup(thread_html, 'lxml')
 
-        # 1. 提取帖子标题
+        # 提取帖子标题
         title_tag = soup.find('title')
         raw_title = title_tag.get_text().strip() if title_tag else ''
         self.thread_title = raw_title.split('-')[0].strip() if '-' in raw_title else raw_title
 
-        # 2. 判断当前你输入的是第几页（从URL中提取）
+        # 从 URL 解析起始页码
         m = re.search(r'thread-\d+-(\d+)-\d+\.html', thread_url)
         if m:
             start_page = int(m.group(1))
@@ -180,16 +179,16 @@ class YamiboScraper:
         self.op_id, self.op_name = '', ''
         self.start_page = start_page
 
-        # 3. 核心优化：如果已经明确了 author_id，直接用！不用再去查了。
+        # 核心优化：如果已经从参数明确了 author_id，则直接使用，跳过抓取楼主身份的步骤
         if pre_author_id:
             self.op_id = pre_author_id
             print(f"  [ℹ] 已从 URL 或参数中获取到指定作者 ID ({self.op_id})，跳过楼主身份抓取。")
-            # 既然是只看该作者的页面，当前页肯定有他的回帖，顺手把作者名字捞出来
+            # 既然是只看该作者的页面，当前页肯定有其回帖，同时提取作者用户名
             author_link = soup.find('a', href=re.compile(rf'uid[=-]{self.op_id}'))
             if author_link:
                 self.op_name = author_link.get_text().strip()
                 
-        # 4. 如果没有明确作者，再去乖乖找楼主
+        # 如果没有明确作者，则解析定位楼主
         else:
             if start_page == 1:
                 first_post = soup.find('div', id=re.compile(r'^post_\d+'))
@@ -217,7 +216,7 @@ class YamiboScraper:
 
         pages = [thread_url]
 
-        # 5. 检测最大页码
+        # 检测最大页码
         max_page = start_page
         pagination = soup.find('div', class_='pg')
         if pagination:
@@ -245,26 +244,26 @@ class YamiboScraper:
         return pages, thread_html
 
     def download_image(self, img_url):
-        """下载图片到本地"""
+        # 下载图片并返回文件名与二进制数据
         if img_url in self.images:
             return self.images[img_url]
 
         try:
-            # 补全URL
+            # 规范化 URL 路径
             if img_url.startswith('//'):
                 img_url = 'https:' + img_url
             elif img_url.startswith('/'):
                 img_url = self.base_url + img_url
             elif img_url.startswith('data/') or img_url.startswith('attachment/'):
-                # 相对路径的附件
+                # 处理相对路径附件
                 img_url = self.base_url + '/' + img_url
             elif not img_url.startswith('http'):
-                # 其他相对路径也补全
+                # 补全其他格式的相对路径
                 img_url = self.base_url + '/' + img_url
 
             response = self.session.get(img_url, timeout=10)
             if response.status_code == 200:
-                # 生成文件名
+                # 生成基于哈希的唯一文件名
                 img_hash = hashlib.md5(img_url.encode()).hexdigest()[:10]
                 ext = img_url.split('.')[-1].split('?')[0].lower()[:4]
                 if ext not in ['jpg', 'jpeg', 'png', 'gif', 'webp']:
@@ -281,7 +280,7 @@ class YamiboScraper:
         return None, None
 
     def chinese_to_arabic(self, chinese_num):
-        """中文数字转阿拉伯数字"""
+        # 将中文数字转换为阿拉伯数字整数
         if chinese_num.isdigit():
             return int(chinese_num)
 
@@ -309,17 +308,15 @@ class YamiboScraper:
         return result if result > 0 else 1
 
     def detect_chapter_from_html(self, content_div):
-        """
-        从HTML中检测章节，避免识别超链接文本
-        返回: (chapter_num, chapter_title)
-        """
-        # 获取前4行的纯文本，同时记录是否在超链接中
+        # 从 HTML 结构中检测章节标题，避免误识别超链接文本。
+        # 返回: (chapter_num, chapter_title)
+        # 获取前 4 行的纯文本，同时记录其是否包含在超链接中
         # 按视觉行提取：内联元素（font/span/a/strong等）与相邻文本拼为同一行，
-        # 只在<br>或块级元素（div/p）处换行
+        # 只在 <br> 或块级元素（div/p）处换行
         lines_info = []  # [(text, is_in_link), ...]
 
         def collect_inline(elem, in_link=False):
-            """递归收集内联元素的纯文本，返回(text, has_link)"""
+            # 递归收集内联元素的纯文本，返回 (text, has_link)
             parts = []
             has_link = in_link
             for child in elem.children:
@@ -334,11 +331,11 @@ class YamiboScraper:
                     parts.append(inner)
                     if child_has_link:
                         has_link = True
-                # br和块元素在内联收集时忽略
+                # br 和块元素在内联收集时被忽略
             return ''.join(parts), has_link
 
         def flush(buf_parts, is_link):
-            """将缓冲区内容作为一行写入lines_info"""
+            # 将缓冲区内容作为单行存入 lines_info
             if len(lines_info) >= 4:
                 return
             text = ''.join(buf_parts).strip()
@@ -346,7 +343,7 @@ class YamiboScraper:
                 lines_info.append((text, is_link))
 
         def process_block(elem, in_link=False):
-            """按块处理：内联内容累积到缓冲区，遇<br>或块元素时换行"""
+            # 按块级逻辑处理：内联内容累积到缓冲区，遇 <br> 或块元素时换行
             if len(lines_info) >= 4:
                 return
             buf = []
@@ -400,33 +397,33 @@ class YamiboScraper:
             r'(?:^|\s)\[第([零一二三四五六七八九十百\d]+)章\](?:\s+(.*))?$',
         ]
 
-        # 检测前4行
+        # 扫描前 4 行特征
         for i, (line, is_in_link) in enumerate(lines_info):
-            if is_in_link:  # 超链接中的文本不识别
+            if is_in_link:  # 超链接中的文本不作为章节标题识别
                 continue
 
-            if len(line) > 100:  # 太长的行跳过
+            if len(line) > 100:  # 过滤异常长行
                 continue
 
             for pattern in patterns:
                 match = re.search(pattern, line, re.IGNORECASE)
                 if match:
                     chapter_num_str = match.group(1)
-                    # group(2)可能是None，需要处理
+                    # group(2) 可能是 None，需处理空值
                     chapter_title = (match.group(2) or '').strip() if len(match.groups()) > 1 else ''
 
                     chapter_num = self.chinese_to_arabic(chapter_num_str)
 
-                    # 如果有标题，直接返回
+                    # 若存在显式标题，立即返回
                     if chapter_title:
                         return chapter_num, f"第 {chapter_num} 章 {chapter_title}"
 
-                    # 没有标题，检查前一行
+                    # 若没有标题，检查前一行内容
                     if i > 0:
                         prev_line, prev_is_link = lines_info[i - 1]
-                        # 前一行不是超链接、不是分隔符、长度合适
+                        # 前一行非超链接、非分隔符且长度合适
                         if prev_line and not prev_is_link and len(prev_line) < 50:
-                            # 检查不是分隔符
+                            # 校验是否为装饰性分隔符
                             if not re.match(r'^[-─=_]{3,}$', prev_line):
                                 return chapter_num, f"第 {chapter_num} 章 {prev_line}"
 
@@ -435,7 +432,7 @@ class YamiboScraper:
         return None, None
 
     def scrape_post_content(self, thread_url, author_id=None):
-        """爬取所有帖子。author_id 为 None 时自动使用楼主ID"""
+        # 爬取所有帖子内容。author_id 为 None 时自动使用楼主 ID
         pages, thread_html = self.get_thread_pages(thread_url, pre_author_id=author_id)
 
         if author_id is None:
@@ -469,20 +466,18 @@ class YamiboScraper:
 
                 content_div = post.find('td', class_='t_f')
                 if content_div:
-                    # 移除编辑信息
+                    # 清理编辑提示、引用及脚本样式
                     for tag in content_div.find_all('i', class_='pstatus'):
                         tag.decompose()
 
-                    # 移除引用
                     for tag in content_div.find_all('blockquote'):
                         tag.decompose()
 
-                    # 移除附件信息
                     for tag in content_div.find_all(['div', 'dl', 'dd', 'span', 'p'],
                                                      class_=re.compile(r'(attach|tip|imgalt|attnm|imgtitle)')):
                         tag.decompose()
 
-                    # 移除包含附件关键字的小段落
+                    # 移除包含特定附件关键字的短段落
                     for tag in list(content_div.find_all(['div', 'p', 'span', 'font'])):
                         text = tag.get_text()
                         if len(text) < 200 and any(kw in text for kw in
@@ -492,8 +487,8 @@ class YamiboScraper:
                     for tag in content_div.find_all(['script', 'style']):
                         tag.decompose()
 
-                    # 处理图片 - 只下载真实图片（包含attachment）
-                    # 优先使用file/zoomfile属性，src可能是懒加载占位符
+                    # 处理图片：只下载真实图片资源（路径包含 attachment）
+                    # 优先使用 file/zoomfile 属性，src 可能是懒加载占位符
                     for img in content_div.find_all('img'):
                         img_url = img.get('file') or img.get('zoomfile') or img.get('src') or ''
                         if img_url and 'attachment' in img_url:
@@ -504,7 +499,7 @@ class YamiboScraper:
                             else:
                                 img.decompose()
                         else:
-                            # 表情包或占位符，删除
+                            # 移除表情包或占位符
                             img.decompose()
 
                     all_posts.append(content_div)
@@ -515,11 +510,9 @@ class YamiboScraper:
         return all_posts
 
     def organize_chapters(self, post_list):
-        """
-        组织章节
-        重复章节号直接保留，不合并不重命名
-        返回: [(章节号, 章节标题, [帖子HTML列表]), ...]
-        """
+        # 组织章节结构
+        # 重复章节号直接保留，不执行合并不重命名操作
+        # 返回: [(章节号, 章节标题, [帖子 HTML 列表]), ...]
         organized_chapters = []
         current_chapter_num = 0
         current_chapter_title = "前言"
@@ -531,28 +524,27 @@ class YamiboScraper:
             chapter_num, chapter_title = self.detect_chapter_from_html(content_div)
 
             if chapter_num:
-                # 识别到章节号，开始新章节
-                # 保存之前的章节
+                # 识别到新章节号，保存当前积累的章节并开启新章
                 if current_posts:
                     organized_chapters.append((current_chapter_num, current_chapter_title, current_posts))
                     print(f"  ✓ {current_chapter_title}")
 
-                # 开始新章节（即使章节号重复也创建新章节）
+                # 记录新章节信息（即使章节号重复也作为独立章节处理）
                 current_chapter_num = chapter_num
                 current_chapter_title = chapter_title
                 current_posts = [content_div]
             else:
-                # 没识别到章节号，合并到前一章
+                # 未检测到章节号，内容合并到当前章节
                 current_posts.append(content_div)
 
-        # 保存最后一章
+        # 保存最后一个章节
         if current_posts:
             organized_chapters.append((current_chapter_num, current_chapter_title, current_posts))
             print(f"  ✓ {current_chapter_title}")
 
         print(f"\n✓ 共识别出 {len(organized_chapters)} 个章节")
 
-        # 统计重复章节
+        # 重复章节统计
         chapter_nums = [ch[0] for ch in organized_chapters]
         duplicates = [num for num in set(chapter_nums) if chapter_nums.count(num) > 1]
         if duplicates:
@@ -562,12 +554,12 @@ class YamiboScraper:
         return organized_chapters
 
     def html_to_epub_content(self, html_list):
-        """将HTML列表转换为EPUB内容，保留格式"""
+        # 将 HTML 列表转换为符合 EPUB 格式的内容，保留排版格式
         parts = []
 
         for idx, html_elem in enumerate(html_list):
             if idx > 0:
-                # 帖子分隔符（前后留空行）
+                # 插入帖子分隔符（前后留白）
                 parts.append('<br/><br/><div class="separator">──────────────────────────────</div><br/><br/>')
 
             content = self.process_html(html_elem)
@@ -576,20 +568,20 @@ class YamiboScraper:
         return '\n'.join(parts)
 
     def process_html(self, element):
-        """递归处理HTML，保留格式"""
+        # 递归处理 HTML 元素，保留核心排版标签
         result = []
 
         for child in element.children:
             if isinstance(child, NavigableString):
                 text = str(child).strip()
                 if text:
-                    # 不是在特殊标签内的文本，包装成段落
+                    # 对于非特定标签内的纯文本进行基础提取
                     result.append(text)
             elif child.name == 'br':
                 result.append('<br/>')
             elif child.name == 'img':
                 src = child.get('src', '')
-                if src and child.get('data-local'):  # 只显示成功下载的图片
+                if src and child.get('data-local'):  # 仅显示成功下载的图片
                     result.append(f'<br/><div class="img-container"><img src="{src}" alt=""/></div><br/>')
             elif child.name in ['strong', 'b']:
                 inner = self.process_html(child)
@@ -619,7 +611,7 @@ class YamiboScraper:
         return ''.join(result)
 
     def create_epub(self, post_list, title, author, output_file):
-        """创建EPUB文件"""
+        # 打包并生成 EPUB 电子书文件
         print(f"\n正在生成EPUB: {output_file}")
 
         organized_chapters = self.organize_chapters(post_list)
@@ -630,7 +622,7 @@ class YamiboScraper:
         book.set_language('zh')
         book.add_author(author)
 
-        # 添加本地下载的图片到EPUB
+        # 将本地图片资源嵌入 EPUB
         print(f"正在将 {len(self.images)} 张图片嵌入EPUB...")
         for img_url, (filename, img_data) in self.images.items():
             img_item = epub.EpubItem(
@@ -641,10 +633,10 @@ class YamiboScraper:
             )
             book.add_item(img_item)
 
-        # 创建章节
+        # 生成并添加章节
         epub_chapters = []
         for idx, (chapter_num, chapter_title, html_list) in enumerate(organized_chapters):
-            # 使用序号作为文件名，保持顺序
+            # 采用序号命名 XHTML 文件以保持阅读顺序
             file_name = f'chapter_{idx:04d}.xhtml'
 
             chapter = epub.EpubHtml(
@@ -653,7 +645,7 @@ class YamiboScraper:
                 lang='zh'
             )
 
-            # 转换HTML内容
+            # 转换并填充 HTML 内容
             content = self.html_to_epub_content(html_list)
             chapter.content = f'<h2>{chapter_title}</h2>\n{content}'
 
@@ -664,7 +656,7 @@ class YamiboScraper:
         book.add_item(epub.EpubNcx())
         book.add_item(epub.EpubNav())
 
-        # CSS样式
+        # 全局 CSS 样式
         style = '''
         body {
             font-family: "Microsoft YaHei", "Noto Sans CJK SC", Arial, sans-serif;
@@ -728,7 +720,7 @@ class YamiboScraper:
         print(f"\n✓ EPUB已生成: {output_file}")
 
     def get_image_media_type(self, filename):
-        """获取图片MIME类型"""
+        # 解析图片文件对应的 MIME 类型映射
         ext = filename.split('.')[-1].lower()
         types = {
             'jpg': 'image/jpeg',
@@ -752,14 +744,14 @@ def main():
     parser.add_argument('--save-html', action='store_true', help='保存HTML到./html/目录（用于调试）')
     args = parser.parse_args()
 
-    # 先解析 tid，用于初始化爬虫
+    # tid 解析，用于初始化爬虫实例
     tid_match = re.search(r'tid=(\d+)', args.url) or re.search(r'/thread-(\d+)-', args.url)
     tid = tid_match.group(1) if tid_match else 'unknown'
 
     scraper = YamiboScraper(args.username, args.password, save_html=args.save_html, tid=tid)
     scraper.login()
 
-    # author_id 优先级：-a 选项 > URL 中的 authorid= > 楼主 ID（None 时在 scrape 内自动解析）
+    # 参数优先级判定：-a 选项 > URL 中的 authorid= > 楼主 ID（None 时在 scrape 内自动解析）
     url_author_id = re.search(r'authorid=(\d+)', args.url)
     pre_author_id = args.author_id or (url_author_id.group(1) if url_author_id else None)
 
@@ -769,7 +761,7 @@ def main():
     thread_title = scraper.thread_title or ''
     op_name = scraper.op_name or ''
 
-    # 用于文件名的安全标题（去除特殊字符）
+    # 安全文件名生成（剔除非法字符）
     safe_title = re.sub(r'[\\/*?:"<>|]', '', thread_title).strip() if thread_title else tid
     default_name = f"yamibo_thread_{tid}_P{scraper.start_page}_{safe_title}"
 
