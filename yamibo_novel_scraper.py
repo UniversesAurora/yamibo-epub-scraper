@@ -28,6 +28,7 @@ class YamiboScraper:
         self.op_id = ''
         self.op_name = ''
         self.tid = tid
+        self.start_page = 1
         self.save_html = save_html
         # HTML 保存到脚本所在目录的 ./html/ 下
         script_path = os.path.dirname(os.path.abspath(sys.argv[0]))
@@ -161,7 +162,6 @@ class YamiboScraper:
         """获取从当前页开始的所有页面URL，同时准确定位帖子标题和楼主信息"""
         print(f"正在分析帖子: {thread_url}")
         thread_html = self._fetch_page(thread_url)
-        self._save_debug_html("thread_page.html", thread_html)
         soup = BeautifulSoup(thread_html, 'lxml')
 
         # 1. 提取帖子标题
@@ -169,7 +169,7 @@ class YamiboScraper:
         raw_title = title_tag.get_text().strip() if title_tag else ''
         self.thread_title = raw_title.split('-')[0].strip() if '-' in raw_title else raw_title
 
-        # 2. 判断当前你输入的是第几页
+        # 2. 判断当前你输入的是第几页（从URL中提取）
         m = re.search(r'thread-\d+-(\d+)-\d+\.html', thread_url)
         if m:
             start_page = int(m.group(1))
@@ -178,6 +178,7 @@ class YamiboScraper:
             start_page = int(m.group(1)) if m else 1
 
         self.op_id, self.op_name = '', ''
+        self.start_page = start_page
 
         # 3. 核心优化：如果已经明确了 author_id，直接用！不用再去查了。
         if pre_author_id:
@@ -200,10 +201,10 @@ class YamiboScraper:
                             self.op_id = uid_match.group(1)
                         self.op_name = author_link.get_text().strip()
             else:
-                print("  [ℹ] 当前不是第一页，正在后台静默请求第 1 页以获取真正的楼主 ID...")
+                print("  [ℹ] 当前不是第一页，正在请求第 1 页以获取真正的楼主 ID...")
                 page1_url = self._make_page_url(thread_url, 1)
                 page1_html = self._fetch_page(page1_url)
-                self._save_debug_html("page1.html", page1_html)
+                self._save_debug_html("page_1.html", page1_html)
                 s1 = BeautifulSoup(page1_html, 'lxml')
                 first_post = s1.find('div', id=re.compile(r'^post_\d+'))
                 if first_post:
@@ -234,14 +235,14 @@ class YamiboScraper:
                         max_page = max(max_page, int(pm.group(1)))
 
         if max_page > start_page:
-            print(f"发现 {max_page} 页内容，从第 {start_page} 页开始抓取")
+            print(f"共 {max_page} 页内容，从第 {start_page} 页开始抓取")
         else:
             print(f"共 {max_page} 页内容")
 
         for page_num in range(start_page + 1, max_page + 1):
             pages.append(self._make_page_url(thread_url, page_num))
 
-        return pages
+        return pages, thread_html
 
     def download_image(self, img_url):
         """下载图片到本地"""
@@ -435,7 +436,7 @@ class YamiboScraper:
 
     def scrape_post_content(self, thread_url, author_id=None):
         """爬取所有帖子。author_id 为 None 时自动使用楼主ID"""
-        pages = self.get_thread_pages(thread_url, pre_author_id=author_id)
+        pages, thread_html = self.get_thread_pages(thread_url, pre_author_id=author_id)
 
         if author_id is None:
             author_id = self.op_id
@@ -445,12 +446,18 @@ class YamiboScraper:
 
         all_posts = []
 
-        for idx, page_url in enumerate(pages, 1):
-            print(f"正在爬取第 {idx}/{len(pages)} 页...")
+        for relative_page_num, page_url in enumerate(pages, start=1):
+            # 计算实际页码：相对页号 + start_page - 1
+            actual_page_num = relative_page_num + self.start_page - 1
+            print(f"正在爬取第 {relative_page_num}/{len(pages)} ({actual_page_num})...")
             time.sleep(1)
 
-            page_html = self._fetch_page(page_url)
-            self._save_debug_html(f"page_{idx}.html", page_html)
+            # 第一页直接使用之前抓取的 thread_html
+            if relative_page_num == 1:
+                page_html = thread_html
+            else:
+                page_html = self._fetch_page(page_url)
+            self._save_debug_html(f"page_{actual_page_num}.html", page_html)
             soup = BeautifulSoup(page_html, 'lxml')
 
             posts = soup.find_all('div', id=re.compile(r'^post_\d+'))
@@ -762,14 +769,9 @@ def main():
     thread_title = scraper.thread_title or ''
     op_name = scraper.op_name or ''
 
-    # ================= 新增：从输入的 URL 中提取起始页码 =================
-    page_match = re.search(r'thread-\d+-(\d+)-\d+\.html', args.url) or re.search(r'[?&]page=(\d+)', args.url)
-    start_page = int(page_match.group(1)) if page_match else 1
-    # ====================================================================
-
     # 用于文件名的安全标题（去除特殊字符）
     safe_title = re.sub(r'[\\/*?:"<>|]', '', thread_title).strip() if thread_title else tid
-    default_name = f"yamibo_thread_{tid}_P{start_page}_{safe_title}"
+    default_name = f"yamibo_thread_{tid}_P{scraper.start_page}_{safe_title}"
 
     title = args.title or thread_title or default_name
     output_file = args.output or f"{default_name}.epub"
